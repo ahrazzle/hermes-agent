@@ -322,3 +322,42 @@ class CredentialPoolModelCooldownMixin:
                     if not is_entitlement_bench(entry, model, until, now):
                         cooled[model] = until
         return {"scope": "models", "models": cooled} if cooled else None
+
+    def clear_billing_benches(self, *, sources: Optional[Iterable[str]] = None) -> int:
+        """Clear ``STATUS_EXHAUSTED`` benches attributed to billing; return how many.
+
+        *sources* limits the clear to entries seeded from those sources: a caller that confirmed
+        one account's balance must not lift the bench on entries it cannot attribute to that
+        account. ``None`` clears every billing bench.
+
+        A credit exhaustion — unlike a rate-limit window — can be cured mid-session by a
+        portal top-up at any moment (#126818): the full bench would keep a live session
+        pinned to its (paid) fallback long after the primary is funded again. Only
+        billing-attributed benches clear here; rate-limit windows, auth failures and
+        unverified-billing benches keep their cooldowns, and active model cooldowns on a
+        cleared entry stay binding (the clear lifts the credential-wide bench only).
+        """
+        from agent.credential_pool import FAILURE_REASON_BILLING, STATUS_EXHAUSTED, _MARK_OK
+
+        allowed_sources = None if sources is None else set(sources)
+        with self._lock:
+            cleared_ids = []
+            for entry in self._entries:
+                if entry.last_status != STATUS_EXHAUSTED or entry.failure_reason != FAILURE_REASON_BILLING:
+                    continue
+                if allowed_sources is not None and entry.source not in allowed_sources:
+                    continue
+                now = time.time()
+                kept = {m: u for m, u in (entry.model_cooldowns or {}).items()
+                        if isinstance(u, (int, float)) and u > now}
+                kinds = {m: k for m, k in (entry.model_cooldown_kinds or {}).items() if m in kept}
+                extra = {k: v for k, v in entry.extra.items()
+                         if k not in ("failure_reason", "cooldown_kind", "transient_strikes", "transient_at")}
+                self._adopt(entry, persist=False, **_MARK_OK, status_cleared_at=now,
+                            model_cooldowns=kept or None, model_cooldown_kinds=kinds or None, extra=extra)
+                cleared_ids.append(entry.id)
+            if cleared_ids:
+                # Declare the reset so the disk-recency merge cannot restore the bench.
+                self._persist(status_cleared_ids=cleared_ids)
+            return len(cleared_ids)
+
