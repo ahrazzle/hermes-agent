@@ -137,14 +137,14 @@ def raise_init_provider_unresolved(agent, refused) -> NoReturn:
         )
         _exhausted_message = (
             pool_billing_message(_explicit, model=agent.model, pool=_pool)
-            or pool_cooldown_message(_explicit)
+            or pool_cooldown_message(_explicit, model=agent.model)
         )
         if _exhausted_message:
             raise ProviderCredentialsExhaustedError(_exhausted_message, provider=_explicit)
     if _explicit and _explicit not in {"auto", "openrouter", "custom"}:
         # Explicit non-OpenRouter provider with no creds and no usable fallback: fail fast.
         from agent.auxiliary_unavailable import ProviderNotConfiguredError, missing_provider_credentials_message
-        raise ProviderNotConfiguredError(missing_provider_credentials_message(_explicit))
+        raise ProviderNotConfiguredError(missing_provider_credentials_message(_explicit, model=agent.model))
     from agent.auxiliary_unavailable import ProviderNotConfiguredError, no_provider_message_for_profile
     raise ProviderNotConfiguredError(no_provider_message_for_profile() or (
         "No LLM provider configured. Run `hermes model` to "
