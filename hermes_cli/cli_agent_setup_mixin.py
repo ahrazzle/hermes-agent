@@ -67,7 +67,7 @@ def _credential_pool_notice(provider: str) -> tuple:
     from agent.credential_pool import STATUS_DEAD, STATUS_EXHAUSTED, load_pool
     try:
         pool = load_pool(provider)
-        if not pool.has_credentials() or pool.has_available():
+        if not pool.has_credentials() or pool.has_available(any_model=True):
             return False, []
         next_at = pool.next_available_at()
         entries = pool.entries()

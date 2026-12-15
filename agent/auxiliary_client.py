@@ -1866,9 +1866,11 @@ def _maybe_wrap_anthropic(
     return AnthropicAuxiliaryClient(real_client, model, api_key, base_url, is_oauth=False)
 
 
-def _read_nous_auth() -> Optional[dict]:
-    """Nous provider state dict from the credential pool or ~/.hermes/auth.json; None when not active with tokens."""
-    pool_present, entry = _select_pool_entry("nous")
+def _read_nous_auth(model: Optional[str] = None) -> Optional[dict]:
+    """Nous provider state dict from the credential pool or ~/.hermes/auth.json; None when not active with tokens.
+
+    *model* scopes the pool selection, so a cooldown on another model's route does not hide the login."""
+    pool_present, entry = _select_pool_entry("nous", model=model)
     if pool_present:
         if entry is None:
             return None
@@ -2284,7 +2286,7 @@ def _describe_openrouter_unavailable(model: str | None = None) -> str:
 
 
 def _try_nous(vision: bool = False) -> tuple[Optional[OpenAI], Optional[str]]:
-    nous = _read_nous_auth()
+    nous = _read_nous_auth(model=_get_aux_model_for_provider("nous") or None)
     runtime = _resolve_nous_runtime_api(force_refresh=False)
     if runtime is None and not nous:
         logger.debug("Auxiliary Nous client unavailable: no Nous authentication found (run: hermes auth).")
@@ -5459,7 +5461,7 @@ def auxiliary_max_tokens_param(value: int, *, model: Optional[str] = None) -> di
     it, and newer OpenAI-family models (by ``model`` name: custom endpoints fronting gpt-5.x) need max_completion_tokens."""
     from agent.provider_route_hooks import model_forces_max_completion_tokens, route_answer
     _custom_base = _current_custom_base_url()
-    direct_openai_family = not _scoped_key_env("OPENROUTER_API_KEY") and _read_nous_auth() is None and (
+    direct_openai_family = not _scoped_key_env("OPENROUTER_API_KEY") and _read_nous_auth(model=model) is None and (
         base_url_hostname(_custom_base) == "api.openai.com"
         or route_answer("max_tokens_param", base_url=_custom_base, model=model or "") == "max_completion_tokens")
     if direct_openai_family or model_forces_max_completion_tokens(model):

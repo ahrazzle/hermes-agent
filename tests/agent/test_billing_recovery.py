@@ -274,7 +274,6 @@ def test_billing_owned_timer_restores_primary_in_same_turn(store, monkeypatch):
 def test_clear_billing_benches_keeps_unrelated_model_cooldowns(store):
     """A top-up lifts the credential-wide bench only; a model cooldown stays binding in every process."""
     until = time.time() + 3600
-    observed = time.time() - 10
     row = _row("billing")
     row["model_cooldowns"] = {"model-x": until}
     row["model_cooldown_kinds"] = {"model-x": "window"}

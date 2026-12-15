@@ -1003,15 +1003,23 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         with self._lock:
             return bool(self._entries)
 
-    def has_available(self, *, model: Optional[str] = None) -> bool:
+    def has_available(self, *, model: Optional[str] = None, any_model: bool = False) -> bool:
         """True if at least one entry is not currently in exhaustion cooldown.
+
+        ``any_model`` answers the provider-level question — "can this
+        credential serve anything" — where a model-scoped cooldown must not
+        count: it benches one model, not the credential (#127682).
+        Credential-wide exhaustion still does. Callers routing a real request
+        keep the default, whose conservative unscoped answer is what keeps a
+        benched model out of unnamed-model rotation.
 
         ``_available_entries`` is not read-only (it prunes aged-out DEAD
         manual entries and persists), so it must run under ``self._lock``
         like every other caller or a probe can race a concurrent rotation.
         """
         with self._lock:
-            available, _pending = self._available_entries(model=model)
+            available, _pending = self._available_entries(
+                model=None if any_model else model, ignore_model_cooldowns=any_model)
             return bool(available)
 
     def lift_reopened_cooldowns(self, *, model: Optional[str] = None, endpoint_url: Optional[str] = None) -> bool:
@@ -1967,10 +1975,14 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
 
     def _available_entries(
         self, *, clear_expired: bool = False, refresh: bool = False, model: Optional[str] = None,
+        ignore_model_cooldowns: bool = False,
     ) -> tuple[list[PooledCredential], list[PooledCredential]]:
         """Return (available, pending_refresh) for entries not in cooldown.
 
         *clear_expired* resets elapsed cooldowns to STATUS_OK and persists.
+        *ignore_model_cooldowns* skips the per-model bench — for
+        provider-level "can this credential serve anything" probes (#127682),
+        never for routing a request.
         *refresh* refreshes entries needing a token refresh (skipped on
         failure) — except single-use-token providers (openai-codex,
         xai-oauth), which are returned as *pending_refresh* so the caller
@@ -1993,6 +2005,13 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
             if synced is not entry:
                 entry = synced
                 cleared_any = True
+            if entry.model_cooldowns and all(
+                    not isinstance(u, (int, float)) or u <= now
+                    for u in entry.model_cooldowns.values()):
+                # Elapsed model cooldowns carry no information: drop them (and their
+                # kinds) so the row stops carrying dead benches into every persist.
+                entry = self._adopt(entry, persist=False, model_cooldowns=None, model_cooldown_kinds=None)
+                cleared_any = True
             if entry.last_status == STATUS_DEAD:
                 # Manual DEAD credentials are pruned after a 24h quiet window;
                 # singleton-seeded ones stay (audit trail, and the seeder would
@@ -2013,7 +2032,7 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
                         entries_to_prune.append(entry.id)  # can't mutate while iterating
                         cleared_any = True
                 continue
-            if model_cooldown_until(entry, model) is not None:
+            if not ignore_model_cooldowns and model_cooldown_until(entry, model) is not None:
                 continue
             if entry.last_status == STATUS_EXHAUSTED:
                 exhausted_until = _exhausted_until(entry, sole_credential=sole_credential)
