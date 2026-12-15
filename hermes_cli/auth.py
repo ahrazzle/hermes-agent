@@ -986,7 +986,7 @@ def _merge_pool_row_generation(
     provider_id: str,
     *,
     base_pair: Optional[tuple[Any, Any]] = None, base_fingerprint: Optional[str] = None,
-    status_cleared: bool = False,
+    status_cleared: bool = False, sole_credential: bool = False,
 ) -> dict[str, Any]:
     """Keep a newer on-disk token generation authoritative during stale writes.
 
@@ -999,7 +999,7 @@ def _merge_pool_row_generation(
     merge_disk = None if status_cleared else disk_entry
     disk_pair = _credential_token_pair(disk_entry)
     if disk_entry is None or base_pair is None or not any(disk_pair) or disk_pair == base_pair:
-        return _merge_disk_cooldown_state(entry, merge_disk, provider_id, base_fingerprint=base_fingerprint)
+        return _merge_disk_cooldown_state(entry, merge_disk, provider_id, base_fingerprint=base_fingerprint, sole_credential=sole_credential)
 
     merged = dict(entry)
 
@@ -1015,11 +1015,12 @@ def _merge_pool_row_generation(
     _take_from_disk(_POOL_TOKEN_GENERATION_FIELDS)
     if not status_cleared and entry.get("last_status") == STATUS_DEAD:
         _take_from_disk((*_POOL_STATUS_FIELDS, "failure_reason"))
-    return _merge_disk_cooldown_state(merged, merge_disk, provider_id, base_fingerprint=base_fingerprint)
+    return _merge_disk_cooldown_state(merged, merge_disk, provider_id, base_fingerprint=base_fingerprint, sole_credential=sole_credential)
 
 
 def _merge_disk_cooldown_state(
-    entry: dict[str, Any], disk_entry: Optional[dict[str, Any]], provider_id: str, *, base_fingerprint: Optional[str] = None,
+    entry: dict[str, Any], disk_entry: Optional[dict[str, Any]], provider_id: str, *,
+    base_fingerprint: Optional[str] = None, sole_credential: bool = False,
 ) -> dict[str, Any]:
     """Keep a newer on-disk cooldown/quarantine over a stale in-memory one.
 
@@ -1057,7 +1058,7 @@ def _merge_disk_cooldown_state(
         if disk_ts <= mem_ts:
             return merged
         if disk_status == STATUS_EXHAUSTED:
-            until = _exhausted_until(PooledCredential.from_dict(provider_id, disk_entry))
+            until = _exhausted_until(PooledCredential.from_dict(provider_id, disk_entry), sole_credential=sole_credential)
             if until is None or until <= time.time():
                 return merged
         return with_disk_status(merged, disk_entry)
@@ -1096,11 +1097,17 @@ def write_credential_pool(
         existing_by_id = _entry_ids(existing_list)
         new_ids = set(_entry_ids(sanitized))
         status_cleared = {cid for cid in (status_cleared_ids or ()) if cid}
+        # Selection re-probes a lone credential ahead of a provider-stated reset (#119163);
+        # the merge must judge "still exhausted" by the same rule or it resurrects the bench.
+        live_ids = {e.get("id") for e in sanitized if isinstance(e, dict) and e.get("last_status") != "dead"}
+        live_ids |= {d.get("id") for d in existing_list
+                     if isinstance(d, dict) and d.get("id") not in removed and d.get("last_status") != "dead"}
+        sole_credential = len(live_ids) <= 1
         merged: list[dict[str, Any]] = [
             _merge_pool_row_generation(
                 e, existing_by_id.get(e.get("id")), provider_id,
                 base_pair=bases.get(e.get("id")), base_fingerprint=getattr(bases, "fingerprints", {}).get(e.get("id")),
-                status_cleared=e.get("id") in status_cleared,
+                status_cleared=e.get("id") in status_cleared, sole_credential=sole_credential,
             )
             if isinstance(e, dict) else e
             for e in sanitized]

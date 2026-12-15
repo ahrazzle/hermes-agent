@@ -304,7 +304,8 @@ class CredentialPoolSelectionMixin:
 
     def _adopt_store_rows(self, rows: dict[str, dict[str, Any]], *, counters: bool) -> None:
         seen = self._store_seen or {}
-        kept = [_reconciled(e, rows[e.id], counters, health=seen.get(e.id) != _health(rows[e.id])) if e.id in rows else e
+        sole = sum(1 for r in rows.values() if r.get("last_status") != "dead") <= 1
+        kept = [_reconciled(e, rows[e.id], counters, health=seen.get(e.id) != _health(rows[e.id]), sole_credential=sole) if e.id in rows else e
                 for e in self._entries if e.id in rows or e.id not in seen]
         if self._current_id is not None and self._current_id in seen and self._current_id not in rows:
             self._current_id = None
@@ -614,7 +615,7 @@ def with_disk_status(row: dict[str, Any], disk_entry: dict[str, Any]) -> dict[st
     return merged
 
 
-def _reconciled(entry: PooledCredential, row: dict[str, Any], counters: bool, *, health: bool) -> PooledCredential:
+def _reconciled(entry: PooledCredential, row: dict[str, Any], counters: bool, *, health: bool, sole_credential: bool = False) -> PooledCredential:
     """*entry* with the store *row*'s health when another process changed it (``health``) and its observation is the
     newer one, the larger use count, and with ``counters`` its place in the order (a plain write keeps its own
     round-robin move)."""
@@ -622,7 +623,7 @@ def _reconciled(entry: PooledCredential, row: dict[str, Any], counters: bool, *,
     from hermes_cli.auth import _POOL_STATUS_FIELDS, _merge_disk_cooldown_state
     updates: dict[str, Any] = {}
     if health:
-        merged = _merge_disk_cooldown_state(entry.to_dict(), row, entry.provider)
+        merged = _merge_disk_cooldown_state(entry.to_dict(), row, entry.provider, sole_credential=sole_credential)
         status = {f: merged.get(f) for f in _POOL_STATUS_FIELDS}
         status["last_status_at"] = _parse_absolute_timestamp(status["last_status_at"])
         if (status["last_status"], status["last_status_at"]) != (entry.last_status, entry.last_status_at):

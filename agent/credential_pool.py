@@ -405,27 +405,59 @@ def _exhausted_ttl(
     base = EXHAUSTED_TTL_429_SECONDS if error_code == 429 else EXHAUSTED_TTL_DEFAULT_SECONDS
     if failure_reason == FAILURE_REASON_BILLING_UNVERIFIED and error_code != 402:
         return min(base, EXHAUSTED_TTL_SOLE_CREDENTIAL_SECONDS)
-    is_billing = error_code == 402 or failure_reason == FAILURE_REASON_BILLING
-    if sole_credential and not is_billing:
+    if sole_credential and not _is_billing_failure(error_code, failure_reason):
         return min(base, EXHAUSTED_TTL_SOLE_CREDENTIAL_SECONDS)
     return base
 
 
+def _is_billing_failure(error_code: Optional[int], failure_reason: Optional[str]) -> bool:
+    """Confirmed billing: a quick retry cannot help, so the full bench stands.
+
+    One home for the rule so the TTL bench and the absolute-reset re-probe cannot drift
+    apart. ``billing_unverified`` is not billing here: the same 400 also covers a
+    content-filter rejection on a healthy credential (#82154), and only a true 402
+    outranks the status.
+    """
+    return error_code == 402 or failure_reason == FAILURE_REASON_BILLING
+
+
+# A lone credential re-probes a provider-stated reset after this share of the window still
+# open when the failure was recorded (floored at the TTL bench). A failed probe re-stamps
+# the row, so each interval is this share of the then-remaining window.
+SOLE_CREDENTIAL_REPROBE_FRACTION = 0.02
+
+
 def _exhausted_until(entry: PooledCredential, *, sole_credential: bool = False) -> Optional[float]:
+    """Epoch when an exhausted entry may re-enter rotation, else ``None``.
+
+    The provider-stated ``last_error_reset_at`` wins, with one exception: a sole
+    non-billing credential has nothing to rotate to, so a subscription-period 429
+    (weekly/monthly window) must not bench it silently for the whole window (#119163).
+    It re-probes at ``max(TTL bench, 2% of the window open at failure)`` after the
+    failure, never past the reset; a failed probe re-stamps the row with a shorter
+    remaining window, so the interval shrinks with the window. Confirmed billing and
+    pools with siblings keep the provider-stated reset. A sole row with a reset but no
+    status stamp (legacy row) is due immediately: one probe re-stamps it.
+
+    Shared by selection and the persist-time merge so both agree on "still exhausted".
+    """
     if entry.last_status != STATUS_EXHAUSTED:
         return None
     reset_at = _parse_absolute_timestamp(entry.last_error_reset_at)
-    if reset_at is not None:
-        return reset_at
-    if entry.last_status_at:
-        return entry.last_status_at + _exhausted_ttl(
-            entry.last_error_code,
-            sole_credential=sole_credential,
-            failure_reason=entry.failure_reason,
-            cooldown_kind=entry.cooldown_kind,
-            transient_strikes=entry.transient_strikes,
-        )
-    return None
+    bench_until = entry.last_status_at + _exhausted_ttl(
+        entry.last_error_code, sole_credential=sole_credential,
+        failure_reason=entry.failure_reason, cooldown_kind=entry.cooldown_kind,
+        transient_strikes=entry.transient_strikes) if entry.last_status_at else None
+    if reset_at is None:
+        return bench_until
+    if sole_credential and not _is_billing_failure(entry.last_error_code, entry.failure_reason):
+        if bench_until is None:
+            return 0.0
+        window = max(0.0, reset_at - entry.last_status_at)
+        reprobe_at = entry.last_status_at + max(
+            bench_until - entry.last_status_at, window * SOLE_CREDENTIAL_REPROBE_FRACTION)
+        return min(reset_at, reprobe_at)
+    return reset_at
 
 
 # --- Custom (OpenAI-compatible) endpoint pool keys ---
